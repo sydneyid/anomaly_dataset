@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from .data import (
 from .hyperparams import HyperparamSearchConfig, ModelHyperparams
 from .metrics import compute_segment_metrics, precision_recall_fbeta
 from .model import build_model, train_model
+from .tf_utils import clear_tf_session
 from .threshold import ThresholdConfig, detect_anomalies
 
 
@@ -107,7 +109,7 @@ def _search_best_model(
     )
 
     best_params: ModelHyperparams | None = None
-    best_model = None
+    best_weights: list[np.ndarray] | None = None
     best_loss = np.inf
 
     candidates = _model_configs(config, channel_id)
@@ -115,30 +117,40 @@ def _search_best_model(
         print(f"  Searching {len(candidates)} hyperparameter configurations...")
 
     for idx, params in enumerate(candidates):
+        clear_tf_session()
         adjacency_norm = normalize_adjacency(params.adjacency.to_matrix(config.window_size))
-        model = build_model(
-            config.window_size,
-            adjacency_norm,
-            gcn_hidden=params.gcn_hidden,
-            dense_hidden=params.dense_hidden,
-            learning_rate=config.learning_rate,
-        )
-        history = train_model(
-            model,
-            x_train,
-            y_train,
-            x_val,
-            y_val,
-            epochs=config.epochs,
-            batch_size=config.batch_size,
-            patience=config.patience,
-            verbose=0,
-        )
-        val_loss = float(min(history.history["val_loss"]))
+        try:
+            model = build_model(
+                config.window_size,
+                adjacency_norm,
+                gcn_hidden=params.gcn_hidden,
+                dense_hidden=params.dense_hidden,
+                learning_rate=config.learning_rate,
+            )
+            history = train_model(
+                model,
+                x_train,
+                y_train,
+                x_val,
+                y_val,
+                epochs=config.epochs,
+                batch_size=config.batch_size,
+                patience=config.patience,
+                verbose=0,
+            )
+            val_loss = float(min(history.history["val_loss"]))
+        except Exception as exc:
+            if config.verbose:
+                print(f"    [{idx + 1}/{len(candidates)}] skipped (training error: {exc})")
+            if "model" in locals():
+                del model
+            clear_tf_session()
+            continue
+
         if val_loss < best_loss:
             best_loss = val_loss
             best_params = params
-            best_model = model
+            best_weights = model.get_weights()
             if config.verbose:
                 n_edges = int(sum(params.adjacency.extra_edges))
                 print(
@@ -146,7 +158,24 @@ def _search_best_model(
                     f"(gcn={params.gcn_hidden}, dense={params.dense_hidden}, extra_edges={n_edges})"
                 )
 
-    assert best_params is not None and best_model is not None
+        del model
+        clear_tf_session()
+
+    assert best_params is not None and best_weights is not None
+
+    clear_tf_session()
+    adjacency_norm = normalize_adjacency(best_params.adjacency.to_matrix(config.window_size))
+    best_model = build_model(
+        config.window_size,
+        adjacency_norm,
+        gcn_hidden=best_params.gcn_hidden,
+        dense_hidden=best_params.dense_hidden,
+        learning_rate=config.learning_rate,
+    )
+    # Subclassed models must run a forward pass before set_weights sees all variables.
+    dummy = np.zeros((1, config.window_size, 1), dtype=np.float32)
+    best_model(dummy, training=False)
+    best_model.set_weights(best_weights)
     return best_params, best_loss, best_model
 
 
@@ -196,7 +225,7 @@ def run_channel(
     counts = compute_segment_metrics(pred_segments, true_segments)
     scores = precision_recall_fbeta(counts["tp"], counts["fp"], counts["fn"], beta=0.5)
 
-    return ChannelResult(
+    result = ChannelResult(
         channel_id=channel_id,
         tp=counts["tp"],
         fp=counts["fp"],
@@ -210,6 +239,11 @@ def run_channel(
         best_dense_hidden=best_params.dense_hidden,
         n_extra_edges=int(sum(best_params.adjacency.extra_edges)),
     )
+
+    del model
+    clear_tf_session()
+    gc.collect()
+    return result
 
 
 def run_all_channels(

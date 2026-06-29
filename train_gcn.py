@@ -4,7 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from pathlib import Path
+
+# Must be set before TensorFlow initializes (Colab/CUDA fallback).
+if "--cpu" in sys.argv:
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
 from gcn_anomaly.data import list_channels
 from gcn_anomaly.hyperparams import HyperparamSearchConfig
@@ -65,12 +71,29 @@ def parse_args() -> argparse.Namespace:
         help="Optional subset of channel IDs (e.g. P-1 S-1). Defaults to all channels.",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--cpu",
+        action="store_true",
+        help="Force CPU training (use if Colab GPU throws CUDA_ERROR_INVALID_HANDLE).",
+    )
     parser.add_argument("--verbose", action="store_true")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+
+    from gcn_anomaly.tf_utils import configure_tensorflow
+
+    configure_tensorflow(use_gpu=not args.cpu)
+    if args.cpu:
+        print("Running on CPU (--cpu)")
+    else:
+        import tensorflow as tf
+
+        gpus = tf.config.list_physical_devices("GPU")
+        print(f"TensorFlow devices: {gpus if gpus else ['CPU']}")
+
     channels = args.channels or list_channels(args.data_dir, "train")
 
     search = HyperparamSearchConfig(
